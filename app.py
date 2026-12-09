@@ -71,29 +71,74 @@ def _place_name(url):
     return None
 
 
+BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+    "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+}
+
+
+def _resolve_short(url, max_hops=8):
+    """Ikuti redirect satu per satu TANPA mengunduh halaman penuh.
+    Berhenti segera setelah koordinat ditemukan pada URL tujuan."""
+    sess = requests.Session()
+    sess.headers.update(BROWSER_HEADERS)
+    sess.cookies.update({"CONSENT": "YES+cb", "SOCS": "CAI"})  # lewati halaman consent Google
+    seen, cur = [url], url
+    for _ in range(max_hops):
+        r = None
+        for attempt in range(3):
+            try:
+                r = sess.get(cur, allow_redirects=False, stream=True, timeout=(10, 20))
+                break
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt == 2:
+                    raise
+                time.sleep(1.5)
+        loc = r.headers.get("Location")
+        if r.status_code in (301, 302, 303, 307, 308) and loc:
+            r.close()
+            cur = urljoin(cur, loc)
+            seen.append(cur)
+            c = _find_coords(cur)
+            if c:
+                return c, seen
+            continue
+        body = b""
+        for chunk in r.iter_content(65536):  # baca maksimal ~400 KB
+            body += chunk
+            if len(body) > 400000:
+                break
+        r.close()
+        return _find_coords(body.decode("utf-8", "ignore")), seen
+    return None, seen
+
+
 def link_to_coords(link):
     link = link.strip()
     if not link:
-        raise ValueError("Empty Link")
+        raise ValueError("Link kosong")
     direct = _find_coords(link)
     if direct:
         return direct
 
     if not link.lower().startswith("http"):
         link = "https://" + link
-
-    r = requests.get(link, headers=UA, timeout=TIMEOUT, allow_redirects=True)
-    urls = [h.headers.get("Location", "") for h in r.history] + [r.url]
-    for u in reversed(urls):
-        c = _find_coords(u)
-        if c:
-            return c
-    c = _find_coords(r.text[:300000])
-    if c:
-        return c
+    try:
+        coords, seen = _resolve_short(link)
+    except (requests.Timeout, requests.ConnectionError):
+        raise RuntimeError(
+            "Tidak bisa terhubung ke Google (timeout).\n\n"
+            "Cek koneksi internet / VPN / proxy, lalu coba lagi.\n"
+            "Alternatif: buka link itu di browser, salin URL panjang di address bar "
+            "(yang memuat '@-6.9,110.4' atau '!3d'), lalu tempel ke kolom ini."
+        )
+    if coords:
+        return coords
 
     # cadangan: geocoding dari nama tempat
-    for u in urls:
+    for u in seen:
         name = _place_name(unquote(u))
         if name:
             g = requests.get(
