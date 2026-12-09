@@ -1,0 +1,21 @@
+"""Membuat icon.ico (multi-ukuran, latar luar lingkaran transparan) dari icon_source.png"""
+from PIL import Image, ImageChops, ImageDraw
+
+SRC, OUT = "icon_source.png", "icon.ico"
+SIZES = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+
+im = Image.open(SRC).convert("RGB")
+bg = Image.new("RGB", im.size, (255, 255, 255))
+bbox = ImageChops.difference(im, bg).point(lambda v: 255 if v > 12 else 0).convert("L").getbbox()
+im = im.crop(bbox)
+side = max(im.size)
+sq = Image.new("RGB", (side, side), (255, 255, 255))
+sq.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+
+big = 1024
+sq = sq.resize((big, big), Image.LANCZOS).convert("RGBA")
+mask = Image.new("L", (big * 2, big * 2), 0)
+ImageDraw.Draw(mask).ellipse((0, 0, big * 2 - 1, big * 2 - 1), fill=255)
+sq.putalpha(mask.resize((big, big), Image.LANCZOS))
+sq.save(OUT, format="ICO", sizes=SIZES)
+print("icon.ico dibuat:", SIZES)
