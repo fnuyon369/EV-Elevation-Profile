@@ -17,7 +17,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin
 
 import numpy as np
 import requests
@@ -26,6 +26,7 @@ import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
 
 def resource_path(name):
     """Lokasi file bawaan, baik saat dijalankan sebagai .py maupun .exe PyInstaller."""
@@ -42,6 +43,8 @@ TIMEOUT = 25
 _NUM = r"(-?\d{1,3}\.\d+)"
 COORD_PATTERNS = [
     rf"!3d{_NUM}!4d{_NUM}",                                  # pin lokasi sebenarnya
+    rf"%213d{_NUM}%214d{_NUM}",                              # pin ter-encode di HTML
+    rf"\[null,null,{_NUM},{_NUM}\]",                         # format array JSON Google Maps
     rf"[?&](?:q|ll|query|destination|daddr|center)=\s*{_NUM}\s*(?:,|%2C)\s*{_NUM}",
     rf"/maps/search/{_NUM},\+?{_NUM}",
     rf"/place/{_NUM},{_NUM}",
@@ -51,7 +54,8 @@ COORD_PATTERNS = [
 
 
 def _find_coords(text):
-    text = unquote(text)
+    text = unquote(unquote(text))
+    text = text.replace("\\u003d", "=").replace("\\u0026", "&").replace("\\/", "/")
     for p in COORD_PATTERNS:
         m = re.search(p, text)
         if m:
@@ -80,22 +84,20 @@ BROWSER_HEADERS = {
 
 
 def _resolve_short(url, max_hops=8):
-    """Ikuti redirect satu per satu TANPA mengunduh halaman penuh.
-    Berhenti segera setelah koordinat ditemukan pada URL tujuan."""
     sess = requests.Session()
     sess.headers.update(BROWSER_HEADERS)
-    sess.cookies.update({"CONSENT": "YES+cb", "SOCS": "CAI"})  # lewati halaman consent Google
+    sess.cookies.update({"CONSENT": "YES+cb", "SOCS": "CAI"})
     seen, cur = [url], url
     for _ in range(max_hops):
         r = None
-        for attempt in range(3):
+        for attempt in range(2):
             try:
-                r = sess.get(cur, allow_redirects=False, stream=True, timeout=(10, 20))
+                r = sess.get(cur, allow_redirects=False, stream=True, timeout=(6, 12))
                 break
             except (requests.Timeout, requests.ConnectionError):
-                if attempt == 2:
+                if attempt == 1:
                     raise
-                time.sleep(1.5)
+                time.sleep(1.0)
         loc = r.headers.get("Location")
         if r.status_code in (301, 302, 303, 307, 308) and loc:
             r.close()
@@ -106,9 +108,9 @@ def _resolve_short(url, max_hops=8):
                 return c, seen
             continue
         body = b""
-        for chunk in r.iter_content(65536):  # baca maksimal ~400 KB
+        for chunk in r.iter_content(65536):
             body += chunk
-            if len(body) > 400000:
+            if len(body) > 500000:
                 break
         r.close()
         return _find_coords(body.decode("utf-8", "ignore")), seen
@@ -125,30 +127,36 @@ def link_to_coords(link):
 
     if not link.lower().startswith("http"):
         link = "https://" + link
+
+    seen = [link]
     try:
         coords, seen = _resolve_short(link)
+        if coords:
+            return coords
     except (requests.Timeout, requests.ConnectionError):
-        raise RuntimeError(
-            "Tidak bisa terhubung ke Google (timeout).\n\n"
-            "Cek koneksi internet / VPN / proxy, lalu coba lagi.\n"
-            "Alternatif: buka link itu di browser, salin URL panjang di address bar "
-            "(yang memuat '@-6.9,110.4' atau '!3d'), lalu tempel ke kolom ini."
-        )
-    if coords:
-        return coords
+        pass
 
-    # cadangan: geocoding dari nama tempat
+    url_nominatim = "https://" + "nominatim.openstreetmap.org" + "/search"
     for u in seen:
         name = _place_name(unquote(u))
         if name:
-            g = requests.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={"q": name, "format": "json", "limit": 1},
-                headers=UA, timeout=TIMEOUT,
-            ).json()
-            if g:
-                return float(g[0]["lat"]), float(g[0]["lon"])
-    raise ValueError("Koordinat tidak ditemukan di link:\n" + link[:120])
+            try:
+                g = requests.get(
+                    url_nominatim,
+                    params={"q": name, "format": "json", "limit": 1},
+                    headers=UA, timeout=15,
+                ).json()
+                if g:
+                    return float(g[0]["lat"]), float(g[0]["lon"])
+            except Exception:
+                pass
+
+    raise RuntimeError(
+        "Gagal membaca link pendek Google Maps (diblokir/timeout).\n\n"
+        "SOLUSI CEPAT:\n"
+        "Tempel langsung angka koordinatnya (contoh: -6.8048, 110.8407) "
+        "atau salin URL panjang dari address bar browser."
+    )
 
 
 # --------------------------------------------------------------------------
@@ -166,17 +174,39 @@ def get_route(points, mode):
     if mode == "straight":
         legs = [haversine(points[i], points[i + 1]) for i in range(len(points) - 1)]
         return list(points), legs
+
     path = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in points)
-    url = f"https://router.project-osrm.org/route/v1/driving/{path}"
-    r = requests.get(url, params={"overview": "full", "geometries": "geojson"},
-                     headers=UA, timeout=60)
-    j = r.json()
-    if j.get("code") != "Ok":
-        raise RuntimeError("OSRM gagal membuat rute: " + str(j.get("message", j.get("code"))))
-    rt = j["routes"][0]
-    coords = [(c[1], c[0]) for c in rt["geometry"]["coordinates"]]
-    legs = [l["distance"] for l in rt["legs"]]
-    return coords, legs
+    servers = [
+        "https://" + "router.project-osrm.org" + f"/route/v1/driving/{path}",
+        "https://" + "routing.openstreetmap.de" + f"/routed-car/route/v1/driving/{path}",
+    ]
+
+    last_err = None
+    for url in servers:
+        for attempt in range(2):
+            try:
+                r = requests.get(
+                    url,
+                    params={"overview": "full", "geometries": "geojson"},
+                    headers=UA,
+                    timeout=(10, 30),
+                )
+                r.raise_for_status()
+                j = r.json()
+                if j.get("code") == "Ok":
+                    rt = j["routes"][0]
+                    coords = [(c[1], c[0]) for c in rt["geometry"]["coordinates"]]
+                    legs = [l["distance"] for l in rt["legs"]]
+                    return coords, legs
+                last_err = j.get("message", j.get("code"))
+            except Exception as e:
+                last_err = e
+                time.sleep(1.5)
+
+    raise RuntimeError(
+        f"Semua server rute OSRM sedang sibuk/timeout.\nDetail: {last_err}\n\n"
+        "Tips: Coba jalankan ulang beberapa saat lagi, atau pilih mode 'Garis lurus' sementara."
+    )
 
 
 def resample(coords, step_m):
@@ -204,6 +234,9 @@ def resample(coords, step_m):
 def fetch_elevation(pts, progress=None):
     out = []
     B = 100
+    url_open_meteo = "https://" + "https://open-meteo.com" + "/v1/elevation"
+    url_open_topo = "https://" + "api.opentopodata.org" + "/v1/srtm30m"
+
     for i in range(0, len(pts), B):
         chunk = pts[i:i + B]
         lats = ",".join(f"{p[0]:.5f}" for p in chunk)
@@ -211,7 +244,7 @@ def fetch_elevation(pts, progress=None):
         vals = None
         for attempt in range(3):
             try:
-                r = requests.get("https://api.open-meteo.com/v1/elevation",
+                r = requests.get(url_open_meteo,
                                  params={"latitude": lats, "longitude": lons},
                                  headers=UA, timeout=TIMEOUT)
                 if r.status_code == 200:
@@ -222,7 +255,7 @@ def fetch_elevation(pts, progress=None):
                 time.sleep(1.5)
         if vals is None:  # cadangan: OpenTopoData
             loc = "|".join(f"{p[0]:.5f},{p[1]:.5f}" for p in chunk)
-            r = requests.get("https://api.opentopodata.org/v1/srtm30m",
+            r = requests.get(url_open_topo,
                              params={"locations": loc}, headers=UA, timeout=TIMEOUT)
             res = r.json().get("results")
             if not res:
