@@ -1,0 +1,66 @@
+name: Build Windows Portable EXE
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ["v*"]          # contoh: git tag v1.0.0 && git push origin v1.0.0
+
+permissions:
+  contents: write         # diperlukan untuk membuat GitHub Release saat tag
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Cek sintaks
+        run: python -m py_compile app.py make_icon.py
+
+      - name: Generate icon.ico
+        run: python make_icon.py
+
+      - name: Build portable EXE (PyInstaller)
+        run: python -m PyInstaller --onefile --windowed --name EV_Elevation_Profiler --icon icon.ico --add-data "icon.ico;." app.py
+
+      - name: Verifikasi hasil build
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/EV_Elevation_Profiler.exe)) { throw "EXE tidak ditemukan" }
+          $f = Get-Item dist/EV_Elevation_Profiler.exe
+          Write-Host ("Ukuran: {0:N1} MB" -f ($f.Length / 1MB))
+          (Get-FileHash $f.FullName -Algorithm SHA256).Hash | Out-File dist/SHA256.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EV_Elevation_Profiler-windows
+          path: |
+            dist/EV_Elevation_Profiler.exe
+            dist/SHA256.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release (hanya saat tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/EV_Elevation_Profiler.exe
+            dist/SHA256.txt
+          generate_release_notes: true
